@@ -16,7 +16,10 @@ package sources
 // into the session deja holds rather than arriving as a second copy of it.
 
 import (
+	"bytes"
 	"encoding/json"
+	"regexp"
+	"strconv"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,7 +83,7 @@ func ParseOpencodeDiff(path string) ([]model.Session, error) {
 		return nil, err
 	}
 	var entries []opencodeDiffEntry
-	if err := json.Unmarshal(b, &entries); err != nil {
+	if err := json.Unmarshal(bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF}), &entries); err != nil {
 		// A file being written while deja reads it, or a shape this build does
 		// not know: not fatal for a store whose sessions come from elsewhere.
 		return nil, nil //nolint:nilerr // a diff file being written is skipped
@@ -134,21 +137,17 @@ func ParseOpencodeDiff(path string) ([]model.Session, error) {
 // adds, in order, for hashing under the file they went into.
 func addedLinesOfUnifiedDiff(patch string) string {
 	var added []string
-	for line := range strings.SplitSeq(patch, "\n") {
-		switch {
-		case strings.HasPrefix(line, "+++"):
-			// A file header, not content.
-		case strings.HasPrefix(line, "+"):
+	forEachUnifiedDiffLine(patch, func(line string, _ bool) {
+		if strings.HasPrefix(line, "+") {
 			added = append(added, line[1:])
 		}
-	}
+	})
 	return strings.Join(added, "\n")
 }
 
 // unifiedDiffSpans turns a unified diff into the "path\nreplaced bytes" records
-// an edit produces everywhere else, so `deja restore` and `deja blame` do not
-// have to know which harness wrote them. Only removed lines: the added side is
-// hashed into a RoleWrote record instead, by addedLinesOfUnifiedDiff.
+// an edit produces everywhere else, so restore and blame do not have to know
+// which harness wrote them. Only removed lines are recorded here.
 func unifiedDiffSpans(file, patch string) []string {
 	var out []string
 	var removed []string
@@ -160,18 +159,106 @@ func unifiedDiffSpans(file, patch string) []string {
 		out = append(out, file+"\n"+span)
 		removed = nil
 	}
-	for line := range strings.SplitSeq(patch, "\n") {
-		switch {
-		case strings.HasPrefix(line, "@@"):
+	forEachUnifiedDiffLine(patch, func(line string, hunkStart bool) {
+		if hunkStart {
 			flush()
-		case strings.HasPrefix(line, "---"), strings.HasPrefix(line, "+++"):
-			// File headers, not content.
-		case strings.HasPrefix(line, "-"):
+			return
+		}
+		if strings.HasPrefix(line, "-") {
 			removed = append(removed, line[1:])
 		}
-	}
+	})
 	flush()
 	return out
+}
+
+var unifiedDiffHunkHeader = regexp.MustCompile("^@@ -[0-9]+(,([0-9]+))? \\+[0-9]+(,([0-9]+))? @@")
+
+func unifiedDiffCounts(header string) (int, int, bool) {
+	match := unifiedDiffHunkHeader.FindStringSubmatch(header)
+	if match == nil {
+		return 0, 0, false
+	}
+	oldCount, ok := unifiedDiffCount(match[2])
+	if !ok {
+		return 0, 0, false
+	}
+	newCount, ok := unifiedDiffCount(match[4])
+	if !ok {
+		return 0, 0, false
+	}
+	return oldCount, newCount, true
+}
+
+func unifiedDiffCount(value string) (int, bool) {
+	if value == "" {
+		return 1, true
+	}
+	count, err := strconv.Atoi(value)
+	return count, err == nil && count >= 0
+}
+
+func isUnifiedDiffFileHeader(line string) bool {
+	return strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ")
+}
+
+// forEachUnifiedDiffLine walks diff lines and marks hunk headers. Hunk counts
+// distinguish actual file headers from source lines whose text begins with
+// the same marker, such as +++expression or --- comment.
+func forEachUnifiedDiffLine(patch string, fn func(line string, hunkStart bool)) {
+	oldRemaining, newRemaining := 0, 0
+	counted, inHunk := false, false
+
+	for line := range strings.SplitSeq(patch, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+
+		if strings.HasPrefix(line, "@@") {
+			oldRemaining, newRemaining, counted = unifiedDiffCounts(line)
+			inHunk = true
+			fn(line, true)
+			continue
+		}
+
+		if !inHunk {
+			if !isUnifiedDiffFileHeader(line) {
+				fn(line, false)
+			}
+			continue
+		}
+
+		if !counted {
+			if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") {
+				inHunk = false
+				continue
+			}
+			fn(line, false)
+			continue
+		}
+
+		if oldRemaining == 0 && newRemaining == 0 {
+			inHunk = false
+			continue
+		}
+
+		fn(line, false)
+		switch {
+		case strings.HasPrefix(line, "-"):
+			if oldRemaining > 0 {
+				oldRemaining--
+			}
+		case strings.HasPrefix(line, "+"):
+			if newRemaining > 0 {
+				newRemaining--
+			}
+		case strings.HasPrefix(line, " "):
+			if oldRemaining > 0 {
+				oldRemaining--
+			}
+			if newRemaining > 0 {
+				newRemaining--
+			}
+		}
+	}
 }
 
 // withOpencodeDiffsFor is withOpencodeDiffs for sessions a pass read on their
